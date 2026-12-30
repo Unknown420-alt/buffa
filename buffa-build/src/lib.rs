@@ -164,7 +164,9 @@ impl Config {
     ///
     /// An enabled message's view refers to the view types of its
     /// message-typed fields, so include every message type reachable from
-    /// the enabled messages — or keep the global setting on.
+    /// the enabled messages or keep the global setting on. Generation
+    /// reports the field and missing type for dependencies in the same run.
+    /// Ensure that externally generated types provide their own views.
     ///
     /// ```rust,ignore
     /// buffa_build::Config::new()

@@ -1,0 +1,4 @@
+kind: Fixed
+body: |-
+    **Report missing view dependencies during generation** (#854). When a selected view needs a disabled view in the same run, the error names the proto field and the message type to enable in `generate_views_in`. For maps it names the map field and its value type. The caller remains responsible for views supplied by other crates.
+time: 2026-12-30T01:10:00+00:00
