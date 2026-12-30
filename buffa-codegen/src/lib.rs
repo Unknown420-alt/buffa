@@ -1252,8 +1252,10 @@ pub struct CodeGenConfig {
     /// message type: generated view code is a large fraction of compile
     /// cost, and response-only messages never need one. An enabled message's
     /// view still refers to the view types of its message-typed fields, so
-    /// include that reachable closure — an enabled view over a disabled
-    /// field type does not compile.
+    /// include every reachable message. Generation returns
+    /// [`CodeGenError::MissingViewDependency`] for a missing local view.
+    /// For imported types generated elsewhere, the caller must ensure
+    /// that the other crate provides the view.
     ///
     /// A rule that matches no generated message produces a
     /// [`CodeGenWarning::GenerateViewsRuleMatchedNothing`].
@@ -3530,6 +3532,61 @@ fn warn_excluded_refs_type(
     });
 }
 
+/// Check direct edges only. Checking every enabled message also covers
+/// transitive dependencies, without following cycles in the message graph.
+fn check_view_dependencies(
+    scan: ExcludedRefScan<'_>,
+    parent: &str,
+    msg: &DescriptorProto,
+) -> Result<(), CodeGenError> {
+    use crate::generated::descriptor::field_descriptor_proto::{Label, Type};
+
+    if msg
+        .options
+        .as_option()
+        .and_then(|o| o.map_entry)
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    let name = msg.name.as_deref().unwrap_or_default();
+    let fqn = format!("{parent}.{name}");
+    if scan.ctx.generate_views(&fqn) {
+        for field in &msg.field {
+            // A map needs its value's view, never the synthetic entry's.
+            let target = if field.label == Some(Label::LABEL_REPEATED)
+                && message::is_map_field(msg, field)
+            {
+                impl_message::find_map_entry_fields(msg, field)?.1
+            } else {
+                field
+            };
+            if !matches!(target.r#type, Some(Type::TYPE_MESSAGE | Type::TYPE_GROUP)) {
+                continue;
+            }
+            let Some(ty) = target.type_name.as_deref() else {
+                continue;
+            };
+            if scan.declared_in_kept.contains(ty)
+                && !scan.ctx.generate_views(ty)
+                && !scan.file_extern_covered.contains(ty)
+                && context::resolve_extern_type(ty, scan.extern_paths).is_none()
+            {
+                let name = field.name.as_deref().unwrap_or("?");
+                return Err(CodeGenError::MissingViewDependency {
+                    field: format!("{fqn}.{name}"),
+                    target: ty.to_owned(),
+                });
+            }
+        }
+    }
+    // A rule can enable a nested message without its parent.
+    for nested in &msg.nested_type {
+        check_view_dependencies(scan, &fqn, nested)?;
+    }
+    Ok(())
+}
+
 fn warn_excluded_refs_field(
     scan: ExcludedRefScan<'_>,
     file_name: &str,
@@ -3635,6 +3692,8 @@ fn warn_excluded_refs_msg(
 ///
 /// - [`CodeGenError::FileNotFound`] if a name in `files_to_generate` has no
 ///   matching descriptor.
+/// - [`CodeGenError::MissingViewDependency`] if a selected view refers
+///   to a local message whose view is disabled.
 /// - [`CodeGenError::OutputFileNameConflict`] if two generated files would
 ///   be written to the same output path.
 /// - [`CodeGenError::InvalidTypeNamePrefix`] if
@@ -4043,6 +4102,17 @@ pub fn generate_with_diagnostics(
         for files in by_package.values() {
             for &file in files {
                 let file_name = file.name.as_deref().unwrap_or("?");
+                if !config.generate_views_in.is_empty() {
+                    let package = file.package.as_deref().unwrap_or_default();
+                    let parent = if package.is_empty() {
+                        String::new()
+                    } else {
+                        format!(".{package}")
+                    };
+                    for msg in &file.message_type {
+                        check_view_dependencies(scan, &parent, msg)?;
+                    }
+                }
                 for msg in &file.message_type {
                     warn_excluded_refs_msg(scan, file_name, msg, "", &mut warned);
                 }
@@ -6109,6 +6179,19 @@ pub enum CodeGenError {
     /// The accumulated `TokenStream` failed to parse as valid Rust syntax.
     #[error("generated code failed to parse as Rust: {0}")]
     InvalidSyntax(String),
+    /// A generated view needs another local message's view, disabled by
+    /// the effective [`CodeGenConfig::generate_views_in`] rules.
+    #[error(
+        "field '{field}' needs a view of '{target}', but its view is disabled. \
+         Enable '{target}' in generate_views_in (plugin: views_in={target}) or \
+         disable views for the containing message"
+    )]
+    MissingViewDependency {
+        /// Fully qualified proto field name, including the leading dot.
+        field: String,
+        /// Fully qualified message type, or the value type for a map.
+        target: String,
+    },
     /// A requested file was not present in the descriptor set.
     #[error("file_to_generate '{0}' not found in descriptor set")]
     FileNotFound(String),

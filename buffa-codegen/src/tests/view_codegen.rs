@@ -995,3 +995,125 @@ fn test_generate_views_in_lazy_and_oneof_selective() {
         "non-matching message view must not be re-exported: {content}"
     );
 }
+
+fn view_dependency_files() -> [FileDescriptorProto; 2] {
+    let mut request = proto3_file("request.proto");
+    request.package = Some("svc".into());
+    request.dependency.push("data.proto".into());
+    request.message_type.push(DescriptorProto {
+        name: Some("Request".into()),
+        field: vec![FieldDescriptorProto {
+            type_name: Some(".data.Item".into()),
+            ..make_field("item", 1, Label::LABEL_OPTIONAL, Type::TYPE_MESSAGE)
+        }],
+        ..Default::default()
+    });
+    let mut data = proto3_file("data.proto");
+    data.package = Some("data".into());
+    data.message_type.push(DescriptorProto {
+        name: Some("Item".into()),
+        ..Default::default()
+    });
+    [request, data]
+}
+
+#[test]
+fn view_dependency_checks_only_generated_local_targets() {
+    let files = view_dependency_files();
+    let targets = ["request.proto".into(), "data.proto".into()];
+    let mut cfg = CodeGenConfig {
+        generate_views: false,
+        generate_views_in: vec![(".svc.Request".into(), true)],
+        ..Default::default()
+    };
+    let error = generate(&files, &targets, &cfg).unwrap_err();
+    assert!(
+        matches!(&error, CodeGenError::MissingViewDependency { field, target }
+        if field == ".svc.Request.item" && target == ".data.Item")
+    );
+    let err = error.to_string();
+    assert!(err.contains("views_in=.data.Item"), "{err}");
+    assert!(
+        err.contains(".svc.Request.item") && err.contains(".data.Item"),
+        "{err}"
+    );
+    assert!(err.contains("generate_views_in"), "{err}");
+
+    generate(&files, &targets[..1], &cfg).expect("import-only views are outside this run");
+    cfg.extern_paths
+        .push((".data".into(), "::external::data".into()));
+    generate(&files, &targets, &cfg).expect("an external type supplies its own view");
+    cfg.extern_paths.clear();
+    cfg.generate_views_in.push((".data.Item".into(), true));
+    generate(&files, &targets, &cfg).expect("both views are enabled");
+}
+
+#[test]
+fn view_dependency_reports_the_map_field_and_value_type() {
+    let mut files = view_dependency_files();
+    let request = &mut files[0].message_type[0];
+    request.nested_type.push(DescriptorProto {
+        name: Some("ItemsEntry".into()),
+        options: Some(MessageOptions {
+            map_entry: Some(true),
+            ..Default::default()
+        })
+        .into(),
+        field: vec![
+            make_field("key", 1, Label::LABEL_OPTIONAL, Type::TYPE_STRING),
+            FieldDescriptorProto {
+                type_name: Some(".data.Item".into()),
+                ..make_field("value", 2, Label::LABEL_OPTIONAL, Type::TYPE_MESSAGE)
+            },
+        ],
+        ..Default::default()
+    });
+    request.field[0] = FieldDescriptorProto {
+        type_name: Some(".svc.Request.ItemsEntry".into()),
+        ..make_field("items", 1, Label::LABEL_REPEATED, Type::TYPE_MESSAGE)
+    };
+    let targets = ["request.proto".into(), "data.proto".into()];
+    let mut cfg = CodeGenConfig {
+        generate_views_in: vec![
+            (".data".into(), false),
+            (".svc.Request.ItemsEntry".into(), false),
+        ],
+        ..Default::default()
+    };
+    let err = generate(&files, &targets, &cfg).unwrap_err().to_string();
+    assert!(
+        err.contains(".svc.Request.items") && err.contains(".data.Item"),
+        "{err}"
+    );
+    assert!(!err.contains("ItemsEntry"), "{err}");
+    cfg.generate_views_in.push((".data.Item".into(), true));
+    generate(&files, &targets, &cfg).expect("the synthetic entry needs no view");
+}
+
+#[test]
+fn view_dependency_checks_nested_oneof_even_if_parent_has_no_view() {
+    let mut files = view_dependency_files();
+    let mut nested = files[0].message_type.pop().unwrap();
+    nested.oneof_decl.push(OneofDescriptorProto {
+        name: Some("choice".into()),
+        ..Default::default()
+    });
+    nested.field[0].oneof_index = Some(0);
+    files[0].package = None;
+    files[0].message_type.push(DescriptorProto {
+        name: Some("Outer".into()),
+        nested_type: vec![nested],
+        ..Default::default()
+    });
+    let cfg = CodeGenConfig {
+        generate_views: false,
+        generate_views_in: vec![(".Outer.Request".into(), true)],
+        ..Default::default()
+    };
+    let targets = ["request.proto".into(), "data.proto".into()];
+    let err = generate(&files, &targets, &cfg).unwrap_err().to_string();
+    assert!(
+        err.contains(".Outer.Request.item") && err.contains(".data.Item"),
+        "{err}"
+    );
+}
